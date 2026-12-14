@@ -1,0 +1,46 @@
+[package]
+name = "pdf-convert"
+version = "1.0.0"
+edition = "2021"
+description = "Reusable PDF -> Markdown/JSON conversion (pdf-inspector + local OCR), as a library and an AWS service"
+license = "MIT"
+
+[lib]
+name = "pdf_convert"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pdf-convert"
+path = "src/lambda/main.rs"
+required-features = ["lambda"]
+
+[features]
+default = []
+# AWS Lambda handlers (router / worker / gather). The library itself has no AWS deps.
+lambda = [
+    "dep:lambda_runtime", "dep:aws-config", "dep:aws-sdk-s3", "dep:aws-sdk-sfn",
+    "dep:aws-sdk-eventbridge", "dep:tokio", "dep:tracing", "dep:tracing-subscriber", "dep:bytes",
+]
+
+[dependencies]
+pdf-inspector = { version = "1.27", features = ["ocr"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+pulldown-cmark = { version = "0.13", default-features = false }
+sha2 = "0.11"
+thiserror = "2"
+
+lambda_runtime = { version = "1", optional = true }
+aws-config = { version = "1", features = ["behavior-version-latest"], optional = true }
+aws-sdk-s3 = { version = "1", optional = true }
+aws-sdk-sfn = { version = "1", optional = true }
+aws-sdk-eventbridge = { version = "1", optional = true }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"], optional = true }
+tracing = { version = "0.1", optional = true }
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter", "json"], optional = true }
+bytes = { version = "1", optional = true }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

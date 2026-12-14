@@ -1,0 +1,342 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  pdf-convert: reusable PDF -> Markdown + JSON service (pdf-inspector, local OCR).
+  One entry point routes small jobs inline and large jobs to a Step Functions
+  fan-out. Deploy one stack per project from a published, versioned image.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Image }
+        Parameters: [ImageUri, Arch]
+      - Label: { default: Storage and trigger }
+        Parameters: [InputBucketName, EnableS3Trigger, InputPrefix, OutputBucketName, OutputPrefix]
+      - Label: { default: Routing and capacity }
+        Parameters: [InlineMaxSeconds, SecondsPerOcrPage, OcrPagesPerChunk, MaxConcurrency, MemorySize]
+      - Label: { default: Integration }
+        Parameters: [EventBusName, EventSource, EnableFunctionUrl, LogRetentionDays]
+
+Parameters:
+  ImageUri:
+    Type: String
+    Description: Published image, e.g. 111122223333.dkr.ecr.eu-central-2.amazonaws.com/pdf-convert:1.0.0-arm64
+  Arch:
+    Type: String
+    Default: arm64
+    AllowedValues: [arm64, x86_64]
+    Description: Must match the image's architecture
+  InputBucketName:
+    Type: String
+    Description: Existing bucket the service may read PDFs from
+  EnableS3Trigger:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Convert PDFs automatically on upload (bucket must send events to EventBridge)
+  InputPrefix:
+    Type: String
+    Default: incoming/
+  OutputBucketName:
+    Type: String
+    Default: ""
+    Description: Leave empty to create a dedicated output bucket
+  OutputPrefix:
+    Type: String
+    Default: converted/
+  InlineMaxSeconds:
+    Type: Number
+    Default: 20
+    Description: Jobs estimated at or below this many seconds run inline
+  SecondsPerOcrPage:
+    Type: Number
+    Default: 3.5
+    Description: Cost model; tune from the EstimatedMs vs DurationMs metrics
+  OcrPagesPerChunk:
+    Type: Number
+    Default: 8
+  MaxConcurrency:
+    Type: Number
+    Default: 20
+    Description: Parallel workers per document (inline Map, keep <= 40)
+  MemorySize:
+    Type: Number
+    Default: 4096
+    Description: Router and worker memory; more memory = more vCPUs for OCR
+  EventBusName:
+    Type: String
+    Default: default
+  EventSource:
+    Type: String
+    Default: pdf-convert
+    Description: EventBridge source of completion/failure events (one per project helps routing)
+  EnableFunctionUrl:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: IAM-authenticated HTTPS endpoint on the router
+  LogRetentionDays:
+    Type: Number
+    Default: 30
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 180, 365]
+
+Conditions:
+  CreateOutputBucket: !Equals [!Ref OutputBucketName, ""]
+  HasTrigger: !Equals [!Ref EnableS3Trigger, "true"]
+  HasUrl: !Equals [!Ref EnableFunctionUrl, "true"]
+
+Globals:
+  Function:
+    Architectures: [!Ref Arch]
+    Environment:
+      Variables:
+        OUTPUT_BUCKET: !If [CreateOutputBucket, !Ref OutputBucket, !Ref OutputBucketName]
+        OUTPUT_PREFIX: !Ref OutputPrefix
+        WORK_PREFIX: _work/
+        EVENT_BUS_NAME: !Ref EventBusName
+        EVENT_SOURCE: !Ref EventSource
+        METRICS_NAMESPACE: !Sub "PdfConvert/${AWS::StackName}"
+        RUST_LOG: info
+
+Resources:
+  OutputBucket:
+    Type: AWS::S3::Bucket
+    Condition: CreateOutputBucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-work-files
+            Status: Enabled
+            Prefix: _work/
+            ExpirationInDays: 1
+
+  # ---------------------------------------------------------------- router
+  ConvertFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      PackageType: Image
+      ImageUri: !Ref ImageUri
+      MemorySize: !Ref MemorySize
+      Timeout: 900
+      EventInvokeConfig:
+        MaximumRetryAttempts: 1
+      Environment:
+        Variables:
+          PDF_CONVERT_HANDLER: convert
+          STATE_MACHINE_ARN: !Ref PdfPipeline
+          INLINE_MAX_SECONDS: !Ref InlineMaxSeconds
+          SECONDS_PER_OCR_PAGE: !Ref SecondsPerOcrPage
+          OCR_PAGES_PER_CHUNK: !Ref OcrPagesPerChunk
+          MAX_CONCURRENCY: !Ref MaxConcurrency
+      Policies:
+        - S3ReadPolicy: { BucketName: !Ref InputBucketName }
+        - S3CrudPolicy: { BucketName: !If [CreateOutputBucket, !Ref OutputBucket, !Ref OutputBucketName] }
+        - StepFunctionsExecutionPolicy: { StateMachineName: !GetAtt PdfPipeline.Name }
+        - EventBridgePutEventsPolicy: { EventBusName: !Ref EventBusName }
+        - Statement:
+            - Effect: Allow
+              Action: states:DescribeExecution
+              Resource: !Sub "arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:execution:${PdfPipeline.Name}:*"
+
+  ConvertFunctionUrl:
+    Type: AWS::Lambda::Url
+    Condition: HasUrl
+    Properties:
+      TargetFunctionArn: !GetAtt ConvertFunction.Arn
+      AuthType: AWS_IAM
+
+  UploadRule:
+    Type: AWS::Events::Rule
+    Condition: HasTrigger
+    Properties:
+      Description: Convert PDFs uploaded under the input prefix
+      EventPattern:
+        source: [aws.s3]
+        detail-type: [Object Created]
+        detail:
+          bucket:
+            name: [!Ref InputBucketName]
+          object:
+            key:
+              - wildcard: !Sub "${InputPrefix}*.pdf"
+      Targets:
+        - Id: convert
+          Arn: !GetAtt ConvertFunction.Arn
+
+  UploadRulePermission:
+    Type: AWS::Lambda::Permission
+    Condition: HasTrigger
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref ConvertFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt UploadRule.Arn
+
+  # -------------------------------------------------------------- pipeline
+  WorkerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      PackageType: Image
+      ImageUri: !Ref ImageUri
+      MemorySize: !Ref MemorySize
+      Timeout: 900
+      Environment:
+        Variables:
+          PDF_CONVERT_HANDLER: worker
+      Policies:
+        - S3ReadPolicy: { BucketName: !Ref InputBucketName }
+        - S3WritePolicy: { BucketName: !If [CreateOutputBucket, !Ref OutputBucket, !Ref OutputBucketName] }
+
+  GatherFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      PackageType: Image
+      ImageUri: !Ref ImageUri
+      MemorySize: 2048
+      Timeout: 300
+      Environment:
+        Variables:
+          PDF_CONVERT_HANDLER: gather
+      Policies:
+        - S3CrudPolicy: { BucketName: !If [CreateOutputBucket, !Ref OutputBucket, !Ref OutputBucketName] }
+        - EventBridgePutEventsPolicy: { EventBusName: !Ref EventBusName }
+
+  PdfPipeline:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Type: STANDARD
+      Policies:
+        - LambdaInvokePolicy: { FunctionName: !Ref WorkerFunction }
+        - LambdaInvokePolicy: { FunctionName: !Ref GatherFunction }
+        - EventBridgePutEventsPolicy: { EventBusName: !Ref EventBusName }
+      DefinitionSubstitutions:
+        WorkerArn: !GetAtt WorkerFunction.Arn
+        GatherArn: !GetAtt GatherFunction.Arn
+        EventBusName: !Ref EventBusName
+        EventSource: !Ref EventSource
+      Definition:
+        Comment: Extract planned page chunks in parallel, then gather. Started by the router.
+        StartAt: ExtractPages
+        States:
+          ExtractPages:
+            Type: Map
+            ItemsPath: $.chunks
+            MaxConcurrencyPath: $.max_concurrency
+            ItemSelector:
+              job.$: $.job
+              pages.$: $$.Map.Item.Value.pages
+            ItemProcessor:
+              ProcessorConfig:
+                Mode: INLINE
+              StartAt: Worker
+              States:
+                Worker:
+                  Type: Task
+                  Resource: arn:aws:states:::lambda:invoke
+                  Parameters:
+                    FunctionName: ${WorkerArn}
+                    Payload.$: $
+                  OutputPath: $.Payload
+                  Retry:
+                    - ErrorEquals: [Lambda.ServiceException, Lambda.AWSLambdaException, Lambda.SdkClientException, Lambda.TooManyRequestsException]
+                      IntervalSeconds: 2
+                      MaxAttempts: 6
+                      BackoffRate: 2
+                      JitterStrategy: FULL
+                    - ErrorEquals: [States.TaskFailed]
+                      IntervalSeconds: 5
+                      MaxAttempts: 1
+                  End: true
+            ResultPath: $.parts
+            Catch:
+              - ErrorEquals: [States.ALL]
+                ResultPath: $.error
+                Next: NotifyFailure
+            Next: Gather
+
+          Gather:
+            Type: Task
+            Resource: arn:aws:states:::lambda:invoke
+            Parameters:
+              FunctionName: ${GatherArn}
+              Payload:
+                job.$: $.job
+                parts.$: $.parts
+            OutputPath: $.Payload
+            Retry:
+              - ErrorEquals: [Lambda.ServiceException, Lambda.AWSLambdaException, Lambda.SdkClientException, Lambda.TooManyRequestsException]
+                IntervalSeconds: 2
+                MaxAttempts: 5
+                BackoffRate: 2
+                JitterStrategy: FULL
+            Catch:
+              - ErrorEquals: [States.ALL]
+                ResultPath: $.error
+                Next: NotifyFailure
+            End: true
+
+          NotifyFailure:
+            Type: Task
+            Resource: arn:aws:states:::events:putEvents
+            Parameters:
+              Entries:
+                - EventBusName: ${EventBusName}
+                  Source: ${EventSource}
+                  DetailType: Document Conversion Failed
+                  Detail:
+                    schema_version: "1.0"
+                    status: failed
+                    route: pipeline
+                    job_id.$: $.job.job_id
+                    source.$: $.job.source
+                    correlation_id.$: $.job.correlation_id
+                    error:
+                      type.$: $.error.Error
+                      message.$: $.error.Cause
+            Next: Failed
+
+          Failed:
+            Type: Fail
+            Error: ConversionFailed
+
+  # ----------------------------------------------------------------- logs
+  ConvertLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${ConvertFunction}
+      RetentionInDays: !Ref LogRetentionDays
+  WorkerLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${WorkerFunction}
+      RetentionInDays: !Ref LogRetentionDays
+  GatherLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${GatherFunction}
+      RetentionInDays: !Ref LogRetentionDays
+
+Outputs:
+  ConvertFunctionArn:
+    Description: Invoke directly (sync or async) with {bucket, key, options?, correlation_id?}
+    Value: !GetAtt ConvertFunction.Arn
+    Export: { Name: !Sub "${AWS::StackName}-ConvertFunctionArn" }
+  ConvertFunctionUrl:
+    Condition: HasUrl
+    Value: !GetAtt ConvertFunctionUrl.FunctionUrl
+  StateMachineArn:
+    Value: !Ref PdfPipeline
+  OutputBucket:
+    Value: !If [CreateOutputBucket, !Ref OutputBucket, !Ref OutputBucketName]
+    Export: { Name: !Sub "${AWS::StackName}-OutputBucket" }
+  EventSource:
+    Description: Subscribe with an EventBridge rule on this source
+    Value: !Ref EventSource
